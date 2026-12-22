@@ -1,0 +1,32 @@
+# Build directories
+build/
+build-*/
+CMakeFiles/
+CMakeCache.txt
+*.o
+*.a
+*.so
+*.d
+*.ninja
+
+# Model weights, expert profiles, logs, and runtime caches
+models/
+kv-checkpoints/
+*.safetensors
+*.safetensors.part
+*.gguf
+*.strata
+*.eprof
+*.eprof.hotset
+*.ncckpt
+*.ncspill
+*.tmp
+*.log
+
+# Local launcher & OS/editor artifacts
+start-server.sh
+.vscode/
+.idea/
+__pycache__/
+*.pyc
+.DS_Store
