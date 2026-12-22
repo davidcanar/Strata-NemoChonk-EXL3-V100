@@ -17,13 +17,13 @@ namespace strata::nemochonk {
 
 struct NcTune {
     // CPU pool: split decode-shaped EXL3 calls into finer work units (0 = off, N = aim for N units per thread).
-    std::atomic<int> exl3_split{2};
+    std::atomic<int> exl3_split{4};
     // Only split when a call has at most this many expert groups (more groups already balance the pool).
     std::atomic<int> exl3_split_max_groups{6};
     // Decode / verify (T below the prefill threshold): max cold experts per layer streamed over PCIe (0 = off).
-    std::atomic<int> decode_pcie{3};
+    std::atomic<int> decode_pcie{5};
     // Minimum number of cold experts in a layer before one is sent over PCIe.
-    std::atomic<int> decode_pcie_min_cold{4};
+    std::atomic<int> decode_pcie_min_cold{3};
     // Adaptive hot set (single-copy VRAM <-> RAM expert exchange) on/off.
     std::atomic<int> swap{1};
     // Recent-hit count a cold expert needs before it may replace a VRAM expert.
@@ -37,6 +37,10 @@ struct NcTune {
     std::atomic<int> swap_verify{0};
     // Cost-aware MTP depth (drop drafts whose expected cold-expert cost exceeds their expected gain).
     std::atomic<int> mtp_cost_aware{1};
+    // Fast lossless INT4_G128 shadow lm_head for MTP drafting only (verify always uses full 6-bit lm_head).
+    std::atomic<int> draft_lmhead{0};
+    // Dual-GPU 2-stage pipeline micro-batching for B=2..4 concurrent decode (GPU 0 || GPU 1 overlap).
+    std::atomic<int> pipe_batch{1};
 
     static NcTune& get() {
         static NcTune t;
@@ -67,10 +71,10 @@ struct NcTune {
             set(line, std::atoi(eq + 1));
         }
         std::fclose(f);
-        std::fprintf(stderr, "[nc-tune] split=%d/%d decode_pcie=%d/%d swap=%d/%d prior=%d rate=%d verify=%d mtp_cost_aware=%d\n",
+        std::fprintf(stderr, "[nc-tune] split=%d/%d decode_pcie=%d/%d swap=%d/%d prior=%d rate=%d verify=%d mtp_cost_aware=%d draft_lmhead=%d pipe_batch=%d\n",
                      exl3_split.load(), exl3_split_max_groups.load(), decode_pcie.load(), decode_pcie_min_cold.load(),
                      swap.load(), swap_thresh.load(), swap_prior.load(), swap_rate.load(), swap_verify.load(),
-                     mtp_cost_aware.load());
+                     mtp_cost_aware.load(), draft_lmhead.load(), pipe_batch.load());
         std::fflush(stderr);
 #endif
     }
@@ -88,6 +92,8 @@ private:
         else if (!std::strncmp(k, "swap_verify", 11)) swap_verify.store(v);
         else if (!std::strncmp(k, "swap", 4)) swap.store(v);
         else if (!std::strncmp(k, "mtp_cost_aware", 14)) mtp_cost_aware.store(v);
+        else if (!std::strncmp(k, "draft_lmhead", 12)) draft_lmhead.store(v);
+        else if (!std::strncmp(k, "pipe_batch", 10)) pipe_batch.store(v);
     }
     void load_env() {
         auto env = [&](const char* name, const char* key) {
@@ -100,6 +106,8 @@ private:
         env("STRATA_NC_SWAP_PRIOR", "swap_prior");
         env("STRATA_NC_SWAP_RATE", "swap_rate");
         env("STRATA_NC_MTP_COST_AWARE", "mtp_cost_aware");
+        env("STRATA_NC_DRAFT_LMHEAD", "draft_lmhead");
+        env("STRATA_NC_PIPE_BATCH", "pipe_batch");
     }
     std::chrono::steady_clock::time_point last_check_{};
     long long last_stamp_ = -1;

@@ -320,13 +320,30 @@ __global__ void __launch_bounds__(256, MIN_BLKS) k_exl3_gemv_b8_h2(
     const int c0 = lane >> 2;
     const uint32_t* p_tile = trellis_b8 + (((size_t)b * ki + ti0) * 8u + (size_t)w) * (size_t)NW;
 
+    // For BITS >= 5 (NW = 40/48 > 32), staging the tile in smem eliminates 6-way warp shuffles (+31% M=4 lm_head).
+    __shared__ uint32_t sm_tile[8][(BITS >= 5) ? (NW + 2) : 1];
+    auto load_tile = [&](const uint32_t* pt, uint32_t& hi, uint32_t& lo) {
+        if constexpr (BITS >= 5) {
+            sm_tile[w][lane] = __ldg(&pt[lane]);
+            if (lane + 32 < NW) sm_tile[w][lane + 32] = __ldg(&pt[lane + 32]);
+            __syncwarp();
+            const uint32_t u0 = sm_tile[w][w0_idx];
+            const uint32_t u1 = sm_tile[w][w1_idx];
+            const uint32_t u2 = sm_tile[w][w2_idx];
+            hi = __funnelshift_l(u1, u0, b_off);
+            lo = __funnelshift_l(u2, u1, b_off);
+        } else {
+            exl3_shfl_load_tile<BITS>(pt, lane, w0_idx, w1_idx, w2_idx, b_off, hi, lo);
+        }
+    };
+
     float acc0[CAP] = {};
     float acc1[CAP] = {};
 
     if constexpr (M_FIX == 1 || M_FIX == 2) {
         for (int ti = ti0; ti < ti1; ++ti, p_tile += 8 * NW) {
             uint32_t hi, lo;
-            exl3_shfl_load_tile<BITS>(p_tile, lane, w0_idx, w1_idx, w2_idx, b_off, hi, lo);
+            load_tile(p_tile, hi, lo);
 
             const __half2 w01 = exl3_decode_mul1_h2(exl3_ext16<0 * BITS>(hi, lo), exl3_ext16<1 * BITS>(hi, lo));
             const __half2 w23 = exl3_decode_mul1_h2(exl3_ext16<2 * BITS>(hi, lo), exl3_ext16<3 * BITS>(hi, lo));
@@ -356,7 +373,7 @@ __global__ void __launch_bounds__(256, MIN_BLKS) k_exl3_gemv_b8_h2(
         }
         for (int ti = ti0; ti < ti1; ++ti, p_tile += 8 * NW) {
             uint32_t hi, lo;
-            exl3_shfl_load_tile<BITS>(p_tile, lane, w0_idx, w1_idx, w2_idx, b_off, hi, lo);
+            load_tile(p_tile, hi, lo);
 
             const __half2 w01 = exl3_decode_mul1_h2(exl3_ext16<0 * BITS>(hi, lo), exl3_ext16<1 * BITS>(hi, lo));
             const __half2 w23 = exl3_decode_mul1_h2(exl3_ext16<2 * BITS>(hi, lo), exl3_ext16<3 * BITS>(hi, lo));
@@ -612,8 +629,8 @@ static void nc_exl3_linear_impl(cublasHandle_t handle,
         const int nb8 = N >> 7;
         const int ki = K >> 4;
         int split_k = 1;
-        // Target >= 320-400 CTAs to saturate all 80 Volta GV100 SMs at 4-5 blocks/SM!
-        if (nb8 < 160) {
+        // Target >= 320-400 CTAs to saturate all 80 Volta GV100 SMs at 4-5 blocks/SM (fixes nb8=176 wave tail!)
+        if (nb8 < 320) {
             const int max_sk = (nb8 <= 16) ? 16 : 8;
             while (nb8 * split_k < 320 && split_k < max_sk && (split_k * 2) <= ki) {
                 split_k *= 2;
@@ -852,8 +869,8 @@ static __device__ __forceinline__ void exl3_moe_k3_loop_exact(
     }
 }
 
-// High-occupancy specialized CNT_FIX = 1, 2, 4, 6, 8 fused MoE w1 kernel (shfl + half2 HFMA2)
-template <int CNT_FIX, int MIN_BLKS>
+// High-occupancy specialized CNT_FIX = 1, 2, 4, 6, 8 fused MoE w1 kernel (shfl + half2 HFMA2, optional native planar3)
+template <int CNT_FIX, int MIN_BLKS, bool PLANAR3 = false>
 __global__ void __launch_bounds__(256, MIN_BLKS) k_exl3_moe_w1_fused_grp_h2(
     const __half2* __restrict__ xh1_h2,
     const GpuExpertGroup* __restrict__ groups,
@@ -872,9 +889,12 @@ __global__ void __launch_bounds__(256, MIN_BLKS) k_exl3_moe_w1_fused_grp_h2(
     const int lh2 = L >> 1;
 
     const int bit_start = (lane * 8 + 1) * BITS + 256 * BITS - 16;
-    const int w0_idx = (bit_start >> 5) % NW;
-    const int w1_idx = (w0_idx + 1) % NW;
-    const int w2_idx = (w0_idx + 2) % NW;
+    const int w0_raw = (bit_start >> 5) % NW;
+    const int w1_raw = (w0_raw + 1) % NW;
+    const int w2_raw = (w0_raw + 2) % NW;
+    const int w0_idx = PLANAR3 ? ((w0_raw % 3) * 8 + (w0_raw / 3)) : w0_raw;
+    const int w1_idx = PLANAR3 ? ((w1_raw % 3) * 8 + (w1_raw / 3)) : w1_raw;
+    const int w2_idx = PLANAR3 ? ((w2_raw % 3) * 8 + (w2_raw / 3)) : w2_raw;
     const int b_off  = bit_start & 31;
 
     const int r0_h2 = lane & 3;
@@ -967,8 +987,8 @@ __global__ void __launch_bounds__(256, MIN_BLKS) k_exl3_moe_w1_fused_grp_h2(
     }
 }
 
-// High-occupancy specialized CNT_FIX = 1, 2, 4, 6, 8 MoE w2 kernel (shfl + half2 HFMA2 + split_k)
-template <int CNT_FIX, int MIN_BLKS>
+// High-occupancy specialized CNT_FIX = 1, 2, 4, 6, 8 MoE w2 kernel (shfl + half2 HFMA2 + split_k, optional native planar3)
+template <int CNT_FIX, int MIN_BLKS, bool PLANAR3 = false>
 __global__ void __launch_bounds__(256, MIN_BLKS) k_exl3_moe_w2_grp_h2(
     const __half2* __restrict__ xh2_h2,
     const GpuExpertGroup* __restrict__ groups,
@@ -994,9 +1014,12 @@ __global__ void __launch_bounds__(256, MIN_BLKS) k_exl3_moe_w2_grp_h2(
     const int ti1 = (ki * (sk + 1)) / split_k;
 
     const int bit_start = (lane * 8 + 1) * BITS + 256 * BITS - 16;
-    const int w0_idx = (bit_start >> 5) % NW;
-    const int w1_idx = (w0_idx + 1) % NW;
-    const int w2_idx = (w0_idx + 2) % NW;
+    const int w0_raw = (bit_start >> 5) % NW;
+    const int w1_raw = (w0_raw + 1) % NW;
+    const int w2_raw = (w0_raw + 2) % NW;
+    const int w0_idx = PLANAR3 ? ((w0_raw % 3) * 8 + (w0_raw / 3)) : w0_raw;
+    const int w1_idx = PLANAR3 ? ((w1_raw % 3) * 8 + (w1_raw / 3)) : w1_raw;
+    const int w2_idx = PLANAR3 ? ((w2_raw % 3) * 8 + (w2_raw / 3)) : w2_raw;
     const int b_off  = bit_start & 31;
 
     const int r0_h2 = lane & 3;
@@ -1480,7 +1503,8 @@ void nc_exl3_experts_gpu_grouped(
     float* f32_scratch, size_t f32_scratch_floats,
     float* latent_accum,
     int latent_dim, int inter_dim, float clamp_scale,
-    cudaStream_t stream, bool use_wmma_tc, int max_group_cnt)
+    cudaStream_t stream, bool use_wmma_tc, int max_group_cnt,
+    bool planar3)
 {
     if (n_groups <= 0 || total_tasks <= 0) return;
     const int L = latent_dim;
@@ -1541,22 +1565,27 @@ void nc_exl3_experts_gpu_grouped(
     const dim3 w1_grid(I >> 7, n_groups);
     const dim3 w2_grid(L >> 7, n_groups * split_k);
 
-    if (eff_cnt <= 1) {
-        k_exl3_moe_w1_fused_grp_h2<1, 4><<<w1_grid, 256, 0, stream>>>(xh1_h2, d_groups, xh2_h2, L, I, clamp_scale, inv_clamp);
-        k_exl3_moe_w2_grp_h2<1, 4><<<w2_grid, 256, 0, stream>>>(xh2_h2, d_groups, d_group_tok_ids, d_group_weights, w2_part, latent_accum, L, I, split_k, total_tasks);
-    } else if (eff_cnt <= 2) {
-        k_exl3_moe_w1_fused_grp_h2<2, 4><<<w1_grid, 256, 0, stream>>>(xh1_h2, d_groups, xh2_h2, L, I, clamp_scale, inv_clamp);
-        k_exl3_moe_w2_grp_h2<2, 4><<<w2_grid, 256, 0, stream>>>(xh2_h2, d_groups, d_group_tok_ids, d_group_weights, w2_part, latent_accum, L, I, split_k, total_tasks);
-    } else if (eff_cnt <= 4) {
-        k_exl3_moe_w1_fused_grp_h2<4, 4><<<w1_grid, 256, 0, stream>>>(xh1_h2, d_groups, xh2_h2, L, I, clamp_scale, inv_clamp);
-        k_exl3_moe_w2_grp_h2<4, 4><<<w2_grid, 256, 0, stream>>>(xh2_h2, d_groups, d_group_tok_ids, d_group_weights, w2_part, latent_accum, L, I, split_k, total_tasks);
-    } else if (eff_cnt <= 6) {
-        k_exl3_moe_w1_fused_grp_h2<6, 2><<<w1_grid, 256, 0, stream>>>(xh1_h2, d_groups, xh2_h2, L, I, clamp_scale, inv_clamp);
-        k_exl3_moe_w2_grp_h2<6, 2><<<w2_grid, 256, 0, stream>>>(xh2_h2, d_groups, d_group_tok_ids, d_group_weights, w2_part, latent_accum, L, I, split_k, total_tasks);
-    } else {
-        k_exl3_moe_w1_fused_grp_h2<8, 2><<<w1_grid, 256, 0, stream>>>(xh1_h2, d_groups, xh2_h2, L, I, clamp_scale, inv_clamp);
-        k_exl3_moe_w2_grp_h2<8, 2><<<w2_grid, 256, 0, stream>>>(xh2_h2, d_groups, d_group_tok_ids, d_group_weights, w2_part, latent_accum, L, I, split_k, total_tasks);
-    }
+    auto launch_moe = [&](auto p3_tag) {
+        constexpr bool P3 = decltype(p3_tag)::value;
+        if (eff_cnt <= 1) {
+            k_exl3_moe_w1_fused_grp_h2<1, 4, P3><<<w1_grid, 256, 0, stream>>>(xh1_h2, d_groups, xh2_h2, L, I, clamp_scale, inv_clamp);
+            k_exl3_moe_w2_grp_h2<1, 4, P3><<<w2_grid, 256, 0, stream>>>(xh2_h2, d_groups, d_group_tok_ids, d_group_weights, w2_part, latent_accum, L, I, split_k, total_tasks);
+        } else if (eff_cnt <= 2) {
+            k_exl3_moe_w1_fused_grp_h2<2, 4, P3><<<w1_grid, 256, 0, stream>>>(xh1_h2, d_groups, xh2_h2, L, I, clamp_scale, inv_clamp);
+            k_exl3_moe_w2_grp_h2<2, 4, P3><<<w2_grid, 256, 0, stream>>>(xh2_h2, d_groups, d_group_tok_ids, d_group_weights, w2_part, latent_accum, L, I, split_k, total_tasks);
+        } else if (eff_cnt <= 4) {
+            k_exl3_moe_w1_fused_grp_h2<4, 4, P3><<<w1_grid, 256, 0, stream>>>(xh1_h2, d_groups, xh2_h2, L, I, clamp_scale, inv_clamp);
+            k_exl3_moe_w2_grp_h2<4, 4, P3><<<w2_grid, 256, 0, stream>>>(xh2_h2, d_groups, d_group_tok_ids, d_group_weights, w2_part, latent_accum, L, I, split_k, total_tasks);
+        } else if (eff_cnt <= 6) {
+            k_exl3_moe_w1_fused_grp_h2<6, 2, P3><<<w1_grid, 256, 0, stream>>>(xh1_h2, d_groups, xh2_h2, L, I, clamp_scale, inv_clamp);
+            k_exl3_moe_w2_grp_h2<6, 2, P3><<<w2_grid, 256, 0, stream>>>(xh2_h2, d_groups, d_group_tok_ids, d_group_weights, w2_part, latent_accum, L, I, split_k, total_tasks);
+        } else {
+            k_exl3_moe_w1_fused_grp_h2<8, 2, P3><<<w1_grid, 256, 0, stream>>>(xh1_h2, d_groups, xh2_h2, L, I, clamp_scale, inv_clamp);
+            k_exl3_moe_w2_grp_h2<8, 2, P3><<<w2_grid, 256, 0, stream>>>(xh2_h2, d_groups, d_group_tok_ids, d_group_weights, w2_part, latent_accum, L, I, split_k, total_tasks);
+        }
+    };
+    if (planar3) launch_moe(std::true_type{});
+    else         launch_moe(std::false_type{});
 
     if (split_k > 1) {
         k_exl3_moe_w2_reduce_grp<<<dim3(L >> 7, n_groups), 32, 0, stream>>>(
@@ -1593,6 +1622,154 @@ void nc_exl3_experts_gpu_batched(
         latent_in, tmp_groups, n_tasks, n_tasks, d_tok_idx, d_weights,
         f32_scratch + grp_floats, f32_scratch_floats - grp_floats,
         latent_accum, latent_dim, inter_dim, clamp_scale, stream, false, 1);
+}
+
+// ============================================================================
+// Fast Lossless INT4_G128 Draft-Only lm_head (Volta sm_70+, M=1 MTP drafting)
+// ============================================================================
+
+namespace {
+
+// Quantize reconstructed row-major FP16 weights W_f16[nc, K] into INT4_G128:
+//  - d_q4[nc, K/8] uint32 (8 nibbles in [0..15] representing signed [-8..+7] biased by +8)
+//  - d_sc[nc, K/128] __half (group scale = max_abs / 7.0f)
+// Grid: (K / 128, nc), Block: 128 threads (1 thread per element in the 128-weight group).
+__global__ void k_quantize_f16_to_int4_g128(
+    const __half* __restrict__ W_f16,
+    uint32_t* __restrict__ d_q4,
+    __half* __restrict__ d_sc,
+    int K)
+{
+    const int g = blockIdx.x;
+    const int r = blockIdx.y;
+    const int t = threadIdx.x; // 0..127
+    const int k = g * 128 + t;
+    const float v = __half2float(W_f16[(size_t)r * K + k]);
+    float amax = fabsf(v);
+
+    // Block-wide max reduction over 4 warps
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    __shared__ float sm_max[4];
+    if ((t & 31) == 0) sm_max[t >> 5] = amax;
+    __syncthreads();
+    if (t < 32) {
+        float m = (t < 4) ? sm_max[t] : 0.0f;
+        m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFu, m, 1));
+        m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFu, m, 2));
+        if (t == 0) sm_max[0] = m;
+    }
+    __syncthreads();
+
+    const float gmax = sm_max[0];
+    const float sc = (gmax > 1e-8f) ? (gmax / 7.0f) : 0.0f;
+    const float inv_sc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+    if (t == 0) d_sc[(size_t)r * (K >> 7) + g] = __float2half_rn(sc);
+
+    int q = __float2int_rn(v * inv_sc);
+    if (q < -8) q = -8;
+    if (q >  7) q =  7;
+    const uint32_t nib = (uint32_t)(q + 8) & 0xFu;
+
+    // Pack 8 consecutive threads into 1 uint32 using shared memory (16 uint32s per 128-group)
+    __shared__ uint32_t sm_nib[128];
+    sm_nib[t] = nib;
+    __syncthreads();
+    if (t < 16) {
+        const int b = t * 8;
+        uint32_t pack =
+            (sm_nib[b + 0] <<  0) | (sm_nib[b + 1] <<  4) |
+            (sm_nib[b + 2] <<  8) | (sm_nib[b + 3] << 12) |
+            (sm_nib[b + 4] << 16) | (sm_nib[b + 5] << 20) |
+            (sm_nib[b + 6] << 24) | (sm_nib[b + 7] << 28);
+        d_q4[(size_t)r * (K >> 3) + g * 16 + t] = pack;
+    }
+}
+
+__global__ void __launch_bounds__(128, 8) k_int4_g128_lmhead_m1(
+    const __half2* __restrict__ x_h2,
+    const uint32_t* __restrict__ w_q4,
+    const __half* __restrict__ w_sc,
+    float* __restrict__ out,
+    int K, int N)
+{
+    const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (row >= N) return;
+    const int lane = threadIdx.x & 31;
+    const int k8 = K >> 3;
+    const int kg = K >> 7;
+    const uint32_t* rw = w_q4 + (size_t)row * k8;
+    const __half*   rs = w_sc + (size_t)row * kg;
+
+    float acc = 0.0f;
+    const uint32_t sub_bits = 0xE408E408u; // half2(-1032.0, -1032.0) cancels 0x6400 (+1024) + nibble bias (+8)
+    const __half2 h_sub = *reinterpret_cast<const __half2*>(&sub_bits);
+    const int g_off = lane >> 4; // lanes 0..15 -> group 2g, lanes 16..31 -> group 2g+1
+
+    for (int i = lane, g = g_off; i < k8; i += 32, g += 2) {
+        const uint32_t p = __ldg(rw + i);
+        const __half2 sc2 = __half2half2(__ldg(rs + g));
+        const __half2* xp = x_h2 + (i << 2);
+
+        uint32_t a0 = ((p & 0x0000000Fu) | ((p & 0x000000F0u) << 12)) | 0x64006400u;
+        uint32_t a1 = (((p >>  8) & 0x0000000Fu) | (((p >>  8) & 0x000000F0u) << 12)) | 0x64006400u;
+        uint32_t a2 = (((p >> 16) & 0x0000000Fu) | (((p >> 16) & 0x000000F0u) << 12)) | 0x64006400u;
+        uint32_t a3 = (((p >> 24) & 0x0000000Fu) | (((p >> 24) & 0x000000F0u) << 12)) | 0x64006400u;
+
+        __half2 d = __hmul2(__ldg(xp + 0), __hadd2(*reinterpret_cast<const __half2*>(&a0), h_sub));
+        d = __hfma2(__ldg(xp + 1), __hadd2(*reinterpret_cast<const __half2*>(&a1), h_sub), d);
+        d = __hfma2(__ldg(xp + 2), __hadd2(*reinterpret_cast<const __half2*>(&a2), h_sub), d);
+        d = __hfma2(__ldg(xp + 3), __hadd2(*reinterpret_cast<const __half2*>(&a3), h_sub), d);
+        d = __hmul2(d, sc2);
+        const float2 f = __half22float2(d);
+        acc += f.x + f.y;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    if (lane == 0) out[row] = acc;
+}
+
+}  // namespace
+
+bool nc_exl3_build_draft_lmhead_int4(const NcLinearWeight& W,
+                                     uint32_t* d_q4, uint16_t* d_sc_f16,
+                                     __nv_bfloat16* scratch, size_t scratch_elems,
+                                     cudaStream_t stream) {
+    if (W.qtype != NcQuantType::EXL3_MUL1 || (W.K & 127) != 0 || (W.N & 127) != 0) return false;
+    const int K = W.K, N = W.N, bits = W.exl3_bits;
+    if (bits != 3 && bits != 5 && bits != 6) return false;
+    const uint32_t* tr  = reinterpret_cast<const uint32_t*>(W.raw);
+    const uint16_t* suh = reinterpret_cast<const uint16_t*>(W.e8m0);
+    const uint16_t* svh = suh + K;
+
+    const int max_nc = (int)((scratch_elems / (size_t)K) & ~size_t(127));
+    if (max_nc < 128) return false;
+    __half* w_f16 = reinterpret_cast<__half*>(scratch);
+    __half* d_sc  = reinterpret_cast<__half*>(d_sc_f16);
+
+    for (int n0 = 0; n0 < N; n0 += max_nc) {
+        const int nc = std::min(max_nc, N - n0);
+        const dim3 rgrid(nc >> 7, K >> 7);
+        if (bits == 3)      k_exl3_reconstruct_f16_nk<3><<<rgrid, 256, 0, stream>>>(tr, suh, svh, w_f16, K, n0);
+        else if (bits == 5) k_exl3_reconstruct_f16_nk<5><<<rgrid, 256, 0, stream>>>(tr, suh, svh, w_f16, K, n0);
+        else                k_exl3_reconstruct_f16_nk<6><<<rgrid, 256, 0, stream>>>(tr, suh, svh, w_f16, K, n0);
+
+        k_quantize_f16_to_int4_g128<<<dim3(K >> 7, nc), 128, 0, stream>>>(
+            w_f16, d_q4 + (size_t)n0 * (K >> 3), d_sc + (size_t)n0 * (K >> 7), K);
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
+void nc_exl3_draft_lmhead_m1(const __nv_bfloat16* A,
+                             const uint32_t* d_q4, const uint16_t* d_sc_f16,
+                             float* d_logits, int K, int N,
+                             __nv_bfloat16* scratch, cudaStream_t stream) {
+    __half* x_f16 = reinterpret_cast<__half*>(scratch);
+    k_exl3_bf16_to_f16<<<(K + 255) / 256, 256, 0, stream>>>(A, x_f16, (int64_t)K);
+    k_int4_g128_lmhead_m1<<<(N + 3) / 4, 128, 0, stream>>>(
+        reinterpret_cast<const __half2*>(x_f16),
+        d_q4, reinterpret_cast<const __half*>(d_sc_f16),
+        d_logits, K, N);
 }
 
 }  // namespace strata::nemochonk

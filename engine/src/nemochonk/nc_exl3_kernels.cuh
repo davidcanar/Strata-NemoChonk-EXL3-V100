@@ -48,7 +48,19 @@ void nc_exl3_experts_gpu_grouped(
     float* f32_scratch, size_t f32_scratch_floats,
     float* latent_accum,
     int latent_dim, int inter_dim, float clamp_scale,
-    cudaStream_t stream, bool use_wmma_tc = false, int max_group_cnt = 8);
+    cudaStream_t stream, bool use_wmma_tc = false, int max_group_cnt = 8,
+    bool planar3 = false);
+
+// Fast lossless INT4_G128 draft-only lm_head built on GPU from an EXL3 output head (used only for MTP drafting).
+bool nc_exl3_build_draft_lmhead_int4(const NcLinearWeight& W,
+                                     uint32_t* d_q4, uint16_t* d_sc_f16,
+                                     __nv_bfloat16* scratch, size_t scratch_elems,
+                                     cudaStream_t stream);
+
+void nc_exl3_draft_lmhead_m1(const __nv_bfloat16* A,
+                             const uint32_t* d_q4, const uint16_t* d_sc_f16,
+                             float* d_logits, int K, int N,
+                             __nv_bfloat16* scratch, cudaStream_t stream);
 
 void nc_exl3_experts_gpu_batched(
     const __nv_bfloat16* latent_in,

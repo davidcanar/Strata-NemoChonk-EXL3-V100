@@ -606,6 +606,43 @@ int nc_auto_cpu_threads() {
     return std::max(1, hc > 4 ? hc - 2 : hc);   // previous default (non-Linux, or the mask could not be read)
 }
 
+#if defined(__linux__)
+// Collect one logical CPU per unique physical core inside the process's affinity mask.
+// Binding a <=phys-core pool to the *set* of all unique physical cores prevents SMT sibling contention
+// on Zen1 128-bit AVX2 pipes without 1-to-1 single-CPU lock-in stalls against OS/CUDA threads.
+static std::vector<int> build_unique_phys_cpus() {
+    const std::vector<int> avail = affinity_cpus();
+    if (avail.empty()) return {};
+    std::vector<int> phys;
+    std::vector<bool> seen_primary(4096, false);
+    for (int c : avail) {
+        int primary = c;
+        char path[128];
+        std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", c);
+        if (std::FILE* f = std::fopen(path, "r")) {
+            int first_id = -1;
+            if (std::fscanf(f, "%d", &first_id) == 1 && first_id >= 0) primary = first_id;
+            std::fclose(f);
+        }
+        if (primary >= 0 && primary < (int)seen_primary.size() && !seen_primary[(size_t)primary]) {
+            seen_primary[(size_t)primary] = true;
+            phys.push_back(c);
+        }
+    }
+    return phys;
+}
+
+static void bind_current_thread_to_cpu_set(const std::vector<int>& cpus) {
+    if (cpus.empty()) return;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (int c : cpus) {
+        if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &set);
+    }
+    (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+}
+#endif
+
 CpuMxfp4Pool::CpuMxfp4Pool(int num_threads) {
     use_avx2_ = nc_cpu_has_avx2();
     if (num_threads <= 0) {
@@ -613,11 +650,39 @@ CpuMxfp4Pool::CpuMxfp4Pool(int num_threads) {
     } else {
         num_threads_ = std::max(1, num_threads);
     }
+#if defined(__linux__)
+    const char* pin_env = std::getenv("STRATA_NC_PIN_CPU");
+    const bool do_phys_set = (pin_env && pin_env[0] == '1');
+    std::vector<int> phys_cpus;
+    if (do_phys_set) {
+        phys_cpus = build_unique_phys_cpus();
+        // Only apply physical-core-set affinity when the pool fits on unique physical cores
+        // and SMT siblings actually exist (otherwise inherit default process mask).
+        const int avail_n = nc_usable_cpu_count();
+        if (phys_cpus.empty() || num_threads_ > (int)phys_cpus.size() || (int)phys_cpus.size() >= avail_n) {
+            phys_cpus.clear();
+        }
+    }
+#endif
     workers_.reserve(static_cast<size_t>(num_threads_ - 1));
     for (int t = 1; t < num_threads_; ++t) {
+#if defined(__linux__)
+        workers_.emplace_back([this, t, phys_cpus]() {
+            if (!phys_cpus.empty()) bind_current_thread_to_cpu_set(phys_cpus);
+            worker_loop(t);
+        });
+#else
         workers_.emplace_back([this, t]() { worker_loop(t); });
+#endif
     }
+#if defined(__linux__)
+    async_thread_ = std::thread([this, phys_cpus]() {
+        if (!phys_cpus.empty()) bind_current_thread_to_cpu_set(phys_cpus);
+        async_loop();
+    });
+#else
     async_thread_ = std::thread([this]() { async_loop(); });
+#endif
 }
 
 CpuMxfp4Pool::~CpuMxfp4Pool() {
@@ -1244,7 +1309,7 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
         if (exl3_w2_bsum_.size() < static_cast<size_t>(total_toks) * w2_b_str)
             exl3_w2_bsum_.resize(static_cast<size_t>(total_toks) * w2_b_str);
 
-        if (!(total_toks >= 8 && num_threads_ > 1)) for (int g = 0; g < n_groups; ++g) {
+        if (!(total_toks >= 32 && num_threads_ > 1)) for (int g = 0; g < n_groups; ++g) {
             if (groups[g].fmt != ExpertFmt::EXL3_K3) continue;
             const int ioff = grp_inter_off_[static_cast<size_t>(g)];
             const uint16_t* suh = reinterpret_cast<const uint16_t*>(groups[g].w1_scale);
@@ -1380,7 +1445,7 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
         }
     };
 
-    if (has_exl3_groups_ && total_toks >= 8 && num_threads_ > 1) {
+    if (has_exl3_groups_ && total_toks >= 32 && num_threads_ > 1) {
         run_phase(4);
     }
     run_phase(0);

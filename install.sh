@@ -236,7 +236,12 @@ fi
 
 # ---- 7. Generate tailored launcher script & optional systemd user service ----
 GPU_IDS=$(seq -s, 0 $((GPU_COUNT - 1)))
-CPU_THREADS=$(( NPROC > 4 ? NPROC - 3 : NPROC ))
+PHYS_CORES=$(lscpu -p=CORE 2>/dev/null | grep -v '^#' | sort -u | wc -l | tr -d ' ' || echo 0)
+if [[ "$PHYS_CORES" -ge 16 && "$NPROC" -gt "$PHYS_CORES" ]]; then
+  CPU_THREADS="$PHYS_CORES"
+else
+  CPU_THREADS=$(( NPROC > 4 ? NPROC - 3 : NPROC ))
+fi
 SSD_CACHE_DIR="${INSTALL_DIR}/kv-checkpoints"
 mkdir -p "$SSD_CACHE_DIR"
 

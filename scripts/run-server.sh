@@ -17,7 +17,12 @@ if [[ -z "${GPU_IDS:-}" ]]; then
 fi
 if [[ -z "${CPU_THREADS:-}" ]]; then
   NPROC="$(nproc)"
-  CPU_THREADS="$(( NPROC > 4 ? NPROC - 3 : NPROC ))"
+  PHYS_CORES="$(lscpu -p=CORE 2>/dev/null | grep -v '^#' | sort -u | wc -l | tr -d ' ' || echo 0)"
+  if [[ "$PHYS_CORES" -ge 16 && "$NPROC" -gt "$PHYS_CORES" ]]; then
+    CPU_THREADS="$PHYS_CORES"
+  else
+    CPU_THREADS="$(( NPROC > 4 ? NPROC - 3 : NPROC ))"
+  fi
 fi
 
 CTX="${CTX:-262144}"

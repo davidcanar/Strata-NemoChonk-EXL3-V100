@@ -288,6 +288,35 @@ struct NcBatchSegment {
     int out_next_token = -1;
 };
 
+struct NcPipeState {
+    bool valid = false;
+    int total_T = 0;
+    std::vector<NcBatchSegment> segs;
+    std::vector<int> seg_tok_off;
+    std::vector<int> seg_pos_start;
+    std::vector<int> flat_tokens;
+    std::vector<int32_t> flat_phys;
+    std::vector<int32_t> logit_rows;
+    std::vector<int> logit_seg_idx;
+
+    void clear() {
+        valid = false;
+        total_T = 0;
+        segs.clear();
+        seg_tok_off.clear();
+        seg_pos_start.clear();
+        flat_tokens.clear();
+        flat_phys.clear();
+        logit_rows.clear();
+        logit_seg_idx.clear();
+    }
+    bool contains_slot(int s) const {
+        if (!valid) return false;
+        for (const auto& sg : segs) if (sg.slot_id == s) return true;
+        return false;
+    }
+};
+
 class NcEngine {
 public:
     NcEngine();
@@ -373,6 +402,13 @@ public:
 
     // Ragged multi-slot forward pass across up to 4 concurrent slots in ONE GPU pass.
     bool forward_batch_ragged(std::vector<NcBatchSegment>& segs, std::string& err);
+
+    // Dual-GPU 2-stage pipeline micro-batching (overlaps GPU 0 stage0_in with GPU 1 in_flight!).
+    bool can_pipe_batch() const;
+    bool forward_batch_pipe_step(const std::vector<NcBatchSegment>* stage0_in,
+                                 NcPipeState& in_flight,
+                                 std::vector<NcBatchSegment>* stage1_out,
+                                 std::string& err);
 
     // Single-slot paged MTP fast path (used automatically when active_slots == 1 on slot 0).
     bool slot_step_mtp(int slot_id, int last_token, int depth,

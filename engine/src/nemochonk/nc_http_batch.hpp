@@ -371,6 +371,7 @@ inline int run_batched_http_server(nc_sock_t srv,
         std::deque<std::shared_ptr<BatchReq>> paused_q;
         std::shared_ptr<BatchReq> active[4] = {};
         uint64_t spill_seq = 0;
+        NcPipeState pipe_st;
 
         auto count_active = [&]() {
             int c = 0;
@@ -395,6 +396,33 @@ inline int run_batched_http_server(nc_sock_t srv,
             req->finalize_and_close(eng.stats(), s);
             eng.slot_reset(s);
         };
+        auto consume_pipe_outputs = [&](const std::vector<NcBatchSegment>& done_segs) {
+            for (const auto& sg : done_segs) {
+                const int s = sg.slot_id;
+                if (s < 0 || s >= max_slots) continue;
+                auto& req = active[s];
+                if (!req) continue;
+                req->next_token = sg.out_next_token;
+                if (!req->consume_token(req->next_token, tok) || !req->client_alive ||
+                    req->gen_cnt >= req->max_tokens || eng.slot_pos(s) >= opts.max_ctx - 1) {
+                    finish_slot(s, true);
+                }
+            }
+        };
+        auto drain_pipe = [&]() {
+            if (!pipe_st.valid) return;
+            std::vector<NcBatchSegment> done_segs;
+            std::string perr;
+            if (!eng.forward_batch_pipe_step(nullptr, pipe_st, &done_segs, perr)) {
+                std::fprintf(stderr, "[nc-batch] pipe drain ERROR: %s\n", perr.c_str());
+                for (int s = 0; s < max_slots; ++s) {
+                    if (active[s]) finish_slot(s, false);
+                }
+                pipe_st.clear();
+                return;
+            }
+            consume_pipe_outputs(done_segs);
+        };
 
         for (;;) {
             // 1. Drain newly arrived HTTP requests from accept thread
@@ -411,7 +439,13 @@ inline int run_batched_http_server(nc_sock_t srv,
                     incoming_q.pop_front();
                 }
             }
-            if (worker_stop.load() && count_active() == 0 && pending_q.empty() && paused_q.empty()) break;
+            if (worker_stop.load()) {
+                drain_pipe();
+                if (count_active() == 0 && pending_q.empty() && paused_q.empty()) break;
+            }
+            if (pipe_st.valid && (!paused_q.empty() || !pending_q.empty())) {
+                drain_pipe();
+            }
 
             // 2. Resume PAUSED_SSD requests first once enough VRAM pages are free
             while (!paused_q.empty()) {
@@ -481,14 +515,17 @@ inline int run_batched_http_server(nc_sock_t srv,
             // 4. Reap disconnected clients before running GPU work
             for (int s = 0; s < max_slots; ++s) {
                 if (active[s] && !active[s]->check_socket_alive()) {
-                    std::fprintf(stderr, "[nc-batch] Client #%llu disconnected (slot=%d), freeing KV pages.\n",
-                                 (unsigned long long)active[s]->req_id, s);
-                    finish_slot(s, false);
+                    if (pipe_st.contains_slot(s)) drain_pipe();
+                    if (active[s]) {
+                        std::fprintf(stderr, "[nc-batch] Client #%llu disconnected (slot=%d), freeing KV pages.\n",
+                                     (unsigned long long)active[s]->req_id, s);
+                        finish_slot(s, false);
+                    }
                 }
             }
 
             const int n_act = count_active();
-            if (n_act == 0) continue;
+            if (n_act == 0) { drain_pipe(); continue; }
 
             // 5. Check KV page headroom; if tight with >=2 active slots and SSD spill enabled, pause a victim slot to SSD!
             int min_pages_needed = 0;
@@ -504,6 +541,7 @@ inline int run_batched_http_server(nc_sock_t srv,
                 if (want_p > have_p) min_pages_needed += (want_p - have_p);
             }
             if (min_pages_needed > eng.kv_free_pages() && n_act >= 2 && eng.ssd_cache_enabled()) {
+                drain_pipe();
                 // Pick highest-index active slot that owns >= 1 KV page (newest request yields to older ones)
                 int victim = -1;
                 for (int s = max_slots - 1; s >= 0; --s) {
@@ -534,6 +572,7 @@ inline int run_batched_http_server(nc_sock_t srv,
             }
 
             // 6. FAST PATH: Solo request on Slot 0 in DECODE with MTP ready -> full MTP-3 + CUDA Graphs (zero regression!)
+            if (n_act == 1 && pipe_st.valid) drain_pipe();
             if (n_act == 1 && active[0] && active[0]->phase == BatchReq::Phase::DECODE &&
                 pending_q.empty() && paused_q.empty() && eng.slot_mtp_ready(0) &&
                 (active[0]->temp <= 0.0f || opts.mtp_sample)) {
@@ -568,11 +607,70 @@ inline int run_batched_http_server(nc_sock_t srv,
                 }
             }
 
-            // 7. 4-WAY CONTINUOUS BATCHING RAGGED STEP (mixed decode + bounded chunked prefill!)
-            int n_dec = 0;
+            // 6.5. DUAL-GPU 2-STAGE PIPELINE MICRO-BATCHING for pure-decode B=2..4 (overlaps GPU 0 || GPU 1!)
+            int n_dec = 0, n_pref = 0;
             for (int s = 0; s < max_slots; ++s) {
-                if (active[s] && active[s]->phase == BatchReq::Phase::DECODE) ++n_dec;
+                if (!active[s]) continue;
+                if (active[s]->phase == BatchReq::Phase::DECODE) ++n_dec;
+                else if (active[s]->phase == BatchReq::Phase::PREFILL) ++n_pref;
             }
+            if (n_pref == 0 && n_dec >= 2 && pending_q.empty() && paused_q.empty() && eng.can_pipe_batch()) {
+                std::vector<int> ready_slots;
+                bool kv_tight = false;
+                for (int s = 0; s < max_slots; ++s) {
+                    auto& req = active[s];
+                    if (!req || req->phase != BatchReq::Phase::DECODE) continue;
+                    if (pipe_st.contains_slot(s)) continue;
+                    if (eng.slot_pos(s) >= opts.max_ctx - 1) {
+                        req->finish_reason = "length";
+                        finish_slot(s, true);
+                        continue;
+                    }
+                    if (!eng.slot_can_grow(s, eng.slot_pos(s) + 1)) { kv_tight = true; break; }
+                    ready_slots.push_back(s);
+                }
+                if (!kv_tight && (!ready_slots.empty() || pipe_st.valid)) {
+                    // On prologue (!pipe_st.valid), feed the first half (MB0) into GPU 0 so next tick overlaps MB1 || MB0!
+                    const int take_n = pipe_st.valid
+                        ? (int)ready_slots.size()
+                        : std::max(1, (int)ready_slots.size() / 2);
+                    std::vector<NcBatchSegment> s0_segs;
+                    s0_segs.reserve((size_t)take_n);
+                    for (int i = 0; i < take_n; ++i) {
+                        const int s = ready_slots[(size_t)i];
+                        auto& req = active[s];
+                        NcBatchSegment sg;
+                        sg.slot_id = s;
+                        sg.token_ids = &req->next_token;
+                        sg.n_tokens = 1;
+                        sg.want_logits = true;
+                        sg.temp = req->temp;
+                        sg.top_p = req->top_p;
+                        sg.min_p = req->min_p;
+                        sg.top_k = req->top_k;
+                        sg.rng_seed = req->rng();
+                        s0_segs.push_back(sg);
+                    }
+                    std::vector<NcBatchSegment> done_segs;
+                    std::string perr;
+                    if (!eng.forward_batch_pipe_step(s0_segs.empty() ? nullptr : &s0_segs, pipe_st, &done_segs, perr)) {
+                        std::fprintf(stderr, "[nc-batch] forward_batch_pipe_step ERROR: %s\n", perr.c_str());
+                        for (int s = 0; s < max_slots; ++s) {
+                            if (active[s]) finish_slot(s, false);
+                        }
+                        pipe_st.clear();
+                        continue;
+                    }
+                    consume_pipe_outputs(done_segs);
+                    continue;
+                }
+            }
+            if (pipe_st.valid) {
+                drain_pipe();
+                continue;
+            }
+
+            // 7. 4-WAY CONTINUOUS BATCHING RAGGED STEP (mixed decode + bounded chunked prefill!)
             const int prefill_budget = (n_dec > 0)
                 ? std::min(opts.prefill_chunk, std::max(16, opts.max_chunk - n_dec))
                 : opts.max_chunk;
