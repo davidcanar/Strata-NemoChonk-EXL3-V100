@@ -5,6 +5,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -32,7 +33,9 @@ struct BatchReq {
 
     bool stream = false;
     bool client_alive = true;
+    bool sse_hdr_sent = false;
     bool sse_started = false;
+    std::chrono::steady_clock::time_point last_sse_ka{};
 
     std::vector<int> prompt_ids;
     int prompt_off = 0;
@@ -89,24 +92,44 @@ struct BatchReq {
         return true;
     }
 
-    bool start_sse() {
-        if (!stream || sse_started) return client_alive;
-        sse_started = true;
+    bool send_sse_headers() {
+        if (!stream || sse_hdr_sent) return client_alive;
+        sse_hdr_sent = true;
+        last_sse_ka = std::chrono::steady_clock::now();
         std::string sse_hdr =
             "HTTP/1.1 200 OK\r\n"
             "Content-Type: text/event-stream; charset=utf-8\r\n"
             "Cache-Control: no-cache\r\n"
             "X-Accel-Buffering: no\r\n" +
             cors_hdrs +
-            "Connection: close\r\n\r\n";
+            "Connection: close\r\n\r\n: ok\n\n";
         client_alive = send_str(cli, sse_hdr);
-        if (client_alive) {
-            std::ostringstream c0;
-            c0 << "data: {\"id\":\"" << comp_id << "\",\"object\":\"chat.completion.chunk\",\"created\":"
-               << created_ts << ",\"model\":\"" << json_escape(model_id)
-               << "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n";
-            client_alive = send_str(cli, c0.str());
+        return client_alive;
+    }
+
+    bool maybe_send_sse_keepalive() {
+        if (!stream || !client_alive || !sse_hdr_sent) return client_alive;
+        auto now = std::chrono::steady_clock::now();
+        if (now - last_sse_ka >= std::chrono::seconds(8)) {
+            last_sse_ka = now;
+            if (!send_str(cli, ": keepalive\n\n")) {
+                client_alive = false;
+                return false;
+            }
         }
+        return true;
+    }
+
+    bool start_sse() {
+        if (!stream || sse_started) return client_alive;
+        if (!send_sse_headers()) return false;
+        sse_started = true;
+        last_sse_ka = std::chrono::steady_clock::now();
+        std::ostringstream c0;
+        c0 << "data: {\"id\":\"" << comp_id << "\",\"object\":\"chat.completion.chunk\",\"created\":"
+           << created_ts << ",\"model\":\"" << json_escape(model_id)
+           << "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n";
+        client_alive = send_str(cli, c0.str());
         return client_alive;
     }
 
@@ -424,6 +447,45 @@ inline int run_batched_http_server(nc_sock_t srv,
             consume_pipe_outputs(done_segs);
         };
 
+        auto pages_for = [&](int toks) -> int {
+            const int pt = eng.kv_page_tokens();
+            return (std::max(0, toks) + pt - 1) / pt;
+        };
+        auto active_extra_headroom = [&]() -> int {
+            int extra = 0;
+            for (int s = 0; s < max_slots; ++s) {
+                if (!active[s]) continue;
+                int target = eng.slot_pos(s) + 1024; // >= 4 decode pages of breathing room per active slot
+                if (active[s]->phase == BatchReq::Phase::PREFILL) {
+                    target = std::max(target, (int)active[s]->prompt_ids.size() + 256);
+                }
+                target = std::min(target, opts.max_ctx);
+                int want_p = pages_for(target);
+                int have_p = eng.slot_page_count(s);
+                if (want_p > have_p) extra += (want_p - have_p);
+            }
+            return extra;
+        };
+        auto paused_fits_now = [&](const std::shared_ptr<BatchReq>& preq) -> bool {
+            const int n_cur = count_active();
+            if (n_cur == 0) {
+                return eng.kv_free_pages() >= std::max(1, pages_for(preq->paused_pos + 1));
+            }
+            int target = (preq->paused_phase == BatchReq::Phase::PREFILL)
+                ? std::max(preq->paused_pos + 256, (int)preq->prompt_ids.size() + 256)
+                : (preq->paused_pos + 1024);
+            target = std::min(target, opts.max_ctx);
+            const int need_p = std::max(1, pages_for(target));
+            return eng.kv_free_pages() >= need_p + active_extra_headroom();
+        };
+        auto pending_fits_now = [&](const std::shared_ptr<BatchReq>& req) -> bool {
+            const int n_cur = count_active();
+            if (n_cur == 0) return eng.kv_free_pages() >= 1;
+            int target = std::min(opts.max_ctx, (int)req->prompt_ids.size() + 256);
+            const int need_p = std::max(1, pages_for(target));
+            return eng.kv_free_pages() >= need_p + active_extra_headroom();
+        };
+
         for (;;) {
             // 1. Drain newly arrived HTTP requests from accept thread
             {
@@ -435,32 +497,70 @@ inline int run_batched_http_server(nc_sock_t srv,
                     });
                 }
                 while (!incoming_q.empty()) {
-                    pending_q.push_back(std::move(incoming_q.front()));
+                    auto r = std::move(incoming_q.front());
                     incoming_q.pop_front();
+                    // Send SSE response headers immediately so clients never time out waiting for headers
+                    // during long prefills or while queued behind another long-context request.
+                    if (r->stream && !r->send_sse_headers()) {
+                        if (r->cli != NC_INVALID_SOCK) { nc_close_sock(r->cli); r->cli = NC_INVALID_SOCK; }
+                        continue;
+                    }
+                    pending_q.push_back(std::move(r));
                 }
             }
             if (worker_stop.load()) {
                 drain_pipe();
                 if (count_active() == 0 && pending_q.empty() && paused_q.empty()) break;
             }
-            if (pipe_st.valid && (!paused_q.empty() || !pending_q.empty())) {
+
+            // Reap disconnected queued/paused clients & send SSE keepalives so waiting clients never time out
+            for (auto it = paused_q.begin(); it != paused_q.end();) {
+                auto& r = *it;
+                if (!r->check_socket_alive() || !r->maybe_send_sse_keepalive()) {
+                    std::fprintf(stderr, "[nc-batch] Paused client #%llu disconnected, removing SSD spill.\n",
+                                 (unsigned long long)r->req_id);
+                    if (!r->spill_path.empty()) {
+                        std::error_code ec;
+                        std::filesystem::remove(r->spill_path, ec);
+                    }
+                    if (r->cli != NC_INVALID_SOCK) { nc_close_sock(r->cli); r->cli = NC_INVALID_SOCK; }
+                    it = paused_q.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            for (auto it = pending_q.begin(); it != pending_q.end();) {
+                auto& r = *it;
+                if (!r->check_socket_alive() || !r->maybe_send_sse_keepalive()) {
+                    std::fprintf(stderr, "[nc-batch] Queued client #%llu disconnected before admission.\n",
+                                 (unsigned long long)r->req_id);
+                    if (r->cli != NC_INVALID_SOCK) { nc_close_sock(r->cli); r->cli = NC_INVALID_SOCK; }
+                    it = pending_q.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+
+            const bool can_admit_now = (find_free_slot() >= 0) &&
+                ((!paused_q.empty() && paused_fits_now(paused_q.front())) ||
+                 (paused_q.empty() && !pending_q.empty() && pending_fits_now(pending_q.front())));
+            if (pipe_st.valid && can_admit_now) {
                 drain_pipe();
             }
 
-            // 2. Resume PAUSED_SSD requests first once enough VRAM pages are free
+            // 2. Resume PAUSED_SSD requests first once enough VRAM pages + active headroom are free (zero spill thrashing!)
             while (!paused_q.empty()) {
                 int s = find_free_slot();
                 if (s < 0) break;
                 auto& preq = paused_q.front();
-                const int need_p = (preq->paused_pos + 16 + eng.kv_page_tokens() - 1) / eng.kv_page_tokens();
-                if (eng.kv_free_pages() < need_p) break;
+                if (!paused_fits_now(preq)) break;
                 auto req = std::move(preq);
                 paused_q.pop_front();
                 std::string rerr;
                 if (!eng.restore_slot_from_ssd(s, req->spill_path, rerr)) {
                     std::fprintf(stderr, "[nc-batch] ERROR restoring #%llu from SSD: %s\n",
                                  (unsigned long long)req->req_id, rerr.c_str());
-                    if (!req->sse_started && req->cli != NC_INVALID_SOCK) {
+                    if (!req->sse_hdr_sent && req->cli != NC_INVALID_SOCK) {
                         send_json_response(req->cli, 500, "Internal Server Error",
                             "{\"error\":{\"message\":\"SSD restore failed\",\"type\":\"server_error\"}}", req->cors_hdrs);
                     }
@@ -477,11 +577,11 @@ inline int run_batched_http_server(nc_sock_t srv,
                 std::fflush(stderr);
             }
 
-            // 3. Admit new queued requests into free slots (lowest slot index first -> solo lands on Slot 0 for MTP-3!)
-            while (!pending_q.empty()) {
+            // 3. Admit new queued requests into free slots ONLY when no paused request is waiting and KV headroom suffices
+            while (paused_q.empty() && !pending_q.empty()) {
                 int s = find_free_slot();
                 if (s < 0) break;
-                if (eng.kv_free_pages() < 1) break;
+                if (!pending_fits_now(pending_q.front())) break;
                 auto req = std::move(pending_q.front());
                 pending_q.pop_front();
                 eng.slot_reset(s);
@@ -512,9 +612,14 @@ inline int run_batched_http_server(nc_sock_t srv,
             stat_queued.store((int)pending_q.size());
             stat_paused.store((int)paused_q.size());
 
-            // 4. Reap disconnected clients before running GPU work
+            // 4. Reap disconnected clients & send SSE keepalives during long prefills before running GPU work
             for (int s = 0; s < max_slots; ++s) {
-                if (active[s] && !active[s]->check_socket_alive()) {
+                if (!active[s]) continue;
+                bool ok_sock = active[s]->check_socket_alive();
+                if (ok_sock && active[s]->phase == BatchReq::Phase::PREFILL) {
+                    ok_sock = active[s]->maybe_send_sse_keepalive();
+                }
+                if (!ok_sock) {
                     if (pipe_st.contains_slot(s)) drain_pipe();
                     if (active[s]) {
                         std::fprintf(stderr, "[nc-batch] Client #%llu disconnected (slot=%d), freeing KV pages.\n",
@@ -524,7 +629,7 @@ inline int run_batched_http_server(nc_sock_t srv,
                 }
             }
 
-            const int n_act = count_active();
+            int n_act = count_active();
             if (n_act == 0) { drain_pipe(); continue; }
 
             // 5. Check KV page headroom; if tight with >=2 active slots and SSD spill enabled, pause a victim slot to SSD!
@@ -564,7 +669,9 @@ inline int run_batched_http_server(nc_sock_t srv,
                         std::fprintf(stderr, "[nc-batch] Paused #%llu (slot=%d, pos=%d) -> SSD %s (free_pages=%d)\n",
                                      (unsigned long long)paused_q.back()->req_id, victim, vpos, spath.c_str(), eng.kv_free_pages());
                         std::fflush(stderr);
-                        continue; // re-evaluate step cleanly
+                        // Fall through so surviving active slot(s) immediately advance instead of bouncing back to Step 2!
+                        n_act = count_active();
+                        if (n_act == 0) continue;
                     } else {
                         std::fprintf(stderr, "[nc-batch] WARNING: SSD spill failed for slot %d: %s\n", victim, serr.c_str());
                     }
@@ -572,10 +679,10 @@ inline int run_batched_http_server(nc_sock_t srv,
             }
 
             // 6. FAST PATH: Solo request on Slot 0 in DECODE with MTP ready -> full MTP-3 + CUDA Graphs (zero regression!)
+            //    Runs even if oversized requests wait in pending_q/paused_q so Slot 0 finishes 2.5x faster and frees KV!
             if (n_act == 1 && pipe_st.valid) drain_pipe();
             if (n_act == 1 && active[0] && active[0]->phase == BatchReq::Phase::DECODE &&
-                pending_q.empty() && paused_q.empty() && eng.slot_mtp_ready(0) &&
-                (active[0]->temp <= 0.0f || opts.mtp_sample)) {
+                eng.slot_mtp_ready(0) && (active[0]->temp <= 0.0f || opts.mtp_sample)) {
                 auto& req = active[0];
                 const int depth = std::min(req->req_mtp_depth, std::max(0, req->max_tokens - req->gen_cnt));
                 // depth 0 (mtp_depth 0 requests, or the last token of any request) also takes this path: the
@@ -614,7 +721,7 @@ inline int run_batched_http_server(nc_sock_t srv,
                 if (active[s]->phase == BatchReq::Phase::DECODE) ++n_dec;
                 else if (active[s]->phase == BatchReq::Phase::PREFILL) ++n_pref;
             }
-            if (n_pref == 0 && n_dec >= 2 && pending_q.empty() && paused_q.empty() && eng.can_pipe_batch()) {
+            if (n_pref == 0 && n_dec >= 2 && eng.can_pipe_batch()) {
                 std::vector<int> ready_slots;
                 bool kv_tight = false;
                 for (int s = 0; s < max_slots; ++s) {
@@ -754,7 +861,7 @@ inline int run_batched_http_server(nc_sock_t srv,
                 std::fprintf(stderr, "[nc-batch] forward_batch_ragged ERROR: %s\n", ferr.c_str());
                 for (int s : seg_slots) {
                     if (active[s]) {
-                        if (!active[s]->sse_started && active[s]->cli != NC_INVALID_SOCK) {
+                        if (!active[s]->sse_hdr_sent && active[s]->cli != NC_INVALID_SOCK) {
                             send_json_response(active[s]->cli, 500, "Internal Server Error",
                                 "{\"error\":{\"message\":\"" + json_escape(ferr) + "\",\"type\":\"server_error\"}}",
                                 active[s]->cors_hdrs);
@@ -983,6 +1090,11 @@ inline int run_batched_http_server(nc_sock_t srv,
         }
         int room = opts.max_ctx - (int)breq->prompt_ids.size();
         if (breq->max_tokens > room) breq->max_tokens = room;
+
+        if (breq->stream && !breq->send_sse_headers()) {
+            nc_close_sock(cli);
+            continue;
+        }
 
         {
             std::lock_guard<std::mutex> lk(q_mu);
